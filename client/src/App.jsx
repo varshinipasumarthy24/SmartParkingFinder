@@ -2,7 +2,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import "./App.css";
 
-const API = "http://localhost:5000/api";
+// Deployed Render backend API
+const API = "https://smartparkingfinder-seti.onrender.com/api";
 
 function App() {
   const [driverId, setDriverId] = useState("driver-1");
@@ -22,28 +23,39 @@ function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [notifications, setNotifications] = useState([]);
 
-  // Load parking slots and reservations.
-  // History and admin data are optional, so they cannot block slots.
+  // Safely read JSON responses
+  async function readResponse(response) {
+    const data = await response.json().catch(() => ({}));
 
+    if (!response.ok) {
+      throw new Error(
+        data.message || `Server error: ${response.status}`
+      );
+    }
+
+    return data;
+  }
+
+  // Load slots, reservations, history and admin data
   const loadData = useCallback(async () => {
     try {
       const safeDriverId = encodeURIComponent(driverId.trim());
 
-      const [slotResponse, reservationResponse] = await Promise.all([
-        fetch(`${API}/slots`),
-        fetch(`${API}/reservations/${safeDriverId}`)
-      ]);
-
-      if (!slotResponse.ok || !reservationResponse.ok) {
-        throw new Error("Could not load parking information. Check the server.");
-      }
+      const [slotResponse, reservationResponse] =
+        await Promise.all([
+          fetch(`${API}/slots`),
+          fetch(`${API}/reservations/${safeDriverId}`)
+        ]);
 
       const [slotData, reservationData] = await Promise.all([
-        slotResponse.json(),
-        reservationResponse.json()
+        readResponse(slotResponse),
+        readResponse(reservationResponse)
       ]);
 
-      if (!Array.isArray(slotData) || !Array.isArray(reservationData)) {
+      if (
+        !Array.isArray(slotData) ||
+        !Array.isArray(reservationData)
+      ) {
         throw new Error("Invalid data received from the server.");
       }
 
@@ -51,19 +63,21 @@ function App() {
       setReservations(reservationData);
       setError("");
 
-      // Load booking history separately.
+      // Load booking history separately
       try {
-        const response = await fetch(`${API}/history/${safeDriverId}`);
+        const response = await fetch(
+          `${API}/history/${safeDriverId}`
+        );
 
         if (response.ok) {
           const data = await response.json();
           setHistory(Array.isArray(data) ? data : []);
         }
-      } catch {
-        console.warn("Booking history is unavailable.");
+      } catch (err) {
+        console.warn("Booking history unavailable:", err.message);
       }
 
-      // Load admin summary separately.
+      // Load admin summary separately
       try {
         const response = await fetch(`${API}/admin/summary`);
 
@@ -71,22 +85,29 @@ function App() {
           const data = await response.json();
           setAdmin(data);
         }
-      } catch {
-        console.warn("Admin summary is unavailable.");
+      } catch (err) {
+        console.warn("Admin summary unavailable:", err.message);
       }
-
     } catch (err) {
-      setError(err.message || "Unable to connect to the server.");
+      console.error("Loading error:", err);
+
+      setError(
+        err.message === "Failed to fetch"
+          ? "Cannot connect to the backend. Please check the server."
+          : err.message || "Unable to load parking information."
+      );
     }
   }, [driverId]);
 
-  // Initial load and automatic updates.
-
+  // Initial loading and automatic refresh
   useEffect(() => {
     loadData();
 
     const refreshTimer = setInterval(loadData, 2000);
-    const clockTimer = setInterval(() => setNow(Date.now()), 1000);
+
+    const clockTimer = setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
 
     return () => {
       clearInterval(refreshTimer);
@@ -94,17 +115,19 @@ function App() {
     };
   }, [loadData]);
 
-  // Manual refresh.
-
+  // Manual refresh
   async function handleRefresh() {
     setRefreshing(true);
     await loadData();
     setRefreshing(false);
   }
 
-  // Reserve, check-in, cancel and checkout actions.
-
-  async function performAction(url, method = "POST", extraData = {}) {
+  // Reserve, check-in, cancel and checkout
+  async function performAction(
+    url,
+    method = "POST",
+    extraData = {}
+  ) {
     if (!driverId.trim()) {
       setError("Please enter a Driver ID first.");
       return;
@@ -126,11 +149,7 @@ function App() {
         })
       });
 
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.message || "Action failed.");
-      }
+      const result = await readResponse(response);
 
       const notice = `${new Date().toLocaleTimeString()} — ${
         result.message || "Updated successfully"
@@ -143,18 +162,22 @@ function App() {
       );
 
       await loadData();
-
     } catch (err) {
-      setError(err.message || "Something went wrong.");
-      await loadData();
+      console.error("Action error:", err);
 
+      setError(
+        err.message === "Failed to fetch"
+          ? "Unable to contact the backend. Please try again."
+          : err.message || "Something went wrong."
+      );
+
+      await loadData();
     } finally {
       setLoading(false);
     }
   }
 
-  // Calculate remaining reservation time.
-
+  // Calculate remaining reservation time
   function getRemainingSeconds(reservation) {
     if (!reservation.expiresAt) return null;
 
@@ -166,8 +189,7 @@ function App() {
     );
   }
 
-  // Dashboard statistics.
-
+  // Dashboard statistics
   const freeCount = slots.filter(
     (slot) => slot.status === "free"
   ).length;
@@ -178,8 +200,7 @@ function App() {
 
   const occupiedCount = slots.length - freeCount;
 
-  // Search and filter parking slots.
-
+  // Search and filter parking slots
   const filteredSlots = useMemo(() => {
     return slots.filter((slot) => {
       const slotName = String(
@@ -204,7 +225,6 @@ function App() {
     <main className="page">
 
       {/* Header */}
-
       <header className="topbar">
         <div>
           <p className="eyebrow">SMART PARKING SYSTEM</p>
@@ -224,7 +244,6 @@ function App() {
       </header>
 
       {/* Statistics */}
-
       <section className="stats">
         <div className="stat-card">
           <span>Available slots</span>
@@ -243,7 +262,6 @@ function App() {
       </section>
 
       {/* Messages */}
-
       {message && (
         <p className="notice success" role="status">
           {message}
@@ -257,7 +275,6 @@ function App() {
       )}
 
       {/* Parking section */}
-
       <section className="section-heading">
         <div>
           <p className="eyebrow">LIVE AVAILABILITY</p>
@@ -274,7 +291,6 @@ function App() {
       </section>
 
       {/* Search and filters */}
-
       <section className="slot-tools">
         <input
           aria-label="Search parking slots"
@@ -295,7 +311,6 @@ function App() {
       </section>
 
       {/* Parking slots */}
-
       <section className="slot-grid">
         {filteredSlots.map((slot) => {
           const isFree = slot.status === "free";
@@ -344,7 +359,6 @@ function App() {
       </section>
 
       {/* Reservations */}
-
       <section className="reservation-section">
         <p className="eyebrow">YOUR BOOKINGS</p>
         <h2>Active reservations</h2>
@@ -438,7 +452,6 @@ function App() {
       </section>
 
       {/* Booking history and notifications */}
-
       <section className="extra-grid">
 
         <article className="panel">
@@ -516,7 +529,6 @@ function App() {
       </section>
 
       {/* Admin dashboard */}
-
       <section className="admin-section">
         <p className="eyebrow">PARKING OPERATIONS</p>
         <h2>Admin dashboard overview</h2>
