@@ -1,4 +1,6 @@
+
 const express = require("express");
+const mongoose = require("mongoose");
 
 const Slot = require("../models/Slot");
 const Driver = require("../models/Driver");
@@ -6,182 +8,521 @@ const Reservation = require("../models/Reservation");
 
 const router = express.Router();
 
-// Display all parking slots.
+const ACTIVE_STATUSES = ["reserved", "checked-in"];
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function runTransaction(callback) {
+  const session = await mongoose.startSession();
+
+  try {
+    let result;
+
+    await session.withTransaction(
+      async () => {
+        result = await callback(session);
+      },
+      {
+        readPreference: "primary",
+        readConcern: { level: "snapshot" },
+        writeConcern: { w: "majority" }
+      }
+    );
+
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
+function sendError(res, error) {
+  console.error(error);
+
+  const status = error.status || 500;
+
+  res.status(status).json({
+    success: false,
+    message:
+      status === 500
+        ? "Server error. Please try again."
+        : error.message
+  });
+}
+
+function requireDriverId(driverId) {
+  if (
+    typeof driverId !== "string" ||
+    !driverId.trim()
+  ) {
+    throw new ApiError(400, "Valid driverId is required.");
+  }
+
+  return driverId.trim();
+}
+
+// GET ALL PARKING SLOTS
 router.get("/slots", async (req, res) => {
   try {
     const slots = await Slot.find().sort({ slotNumber: 1 });
+
     res.json(slots);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Active reservations for one driver.
+// GET ACTIVE RESERVATIONS FOR A DRIVER
 router.get("/reservations/:driverId", async (req, res) => {
   try {
-    const reservations = await Reservation.find({
-      driverId: req.params.driverId,
-      status: { $in: ["reserved", "checked-in"] }
-    }).populate("slotId").sort({ reservedAt: -1 });
-    res.json(reservations);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-});
+    const driverId = requireDriverId(req.params.driverId);
 
-// Complete booking history for one driver.
-router.get("/history/:driverId", async (req, res) => {
-  try {
-    const history = await Reservation.find({ driverId: req.params.driverId })
+    const reservations = await Reservation.find({
+      driverId,
+      status: { $in: ACTIVE_STATUSES }
+    })
       .populate("slotId")
       .sort({ reservedAt: -1 });
-    res.json(history);
+
+    res.json(reservations);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Read-only admin overview. Add authentication before exposing this endpoint publicly.
+// GET RESERVATION HISTORY
+router.get("/history/:driverId", async (req, res) => {
+  try {
+    const driverId = requireDriverId(req.params.driverId);
+
+    const history = await Reservation.find({
+      driverId,
+      status: {
+        $in: ["cancelled", "expired", "completed"]
+      }
+    })
+      .populate("slotId")
+      .sort({ reservedAt: -1 });
+
+    res.json(history);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// ADMIN SUMMARY
 router.get("/admin/summary", async (req, res) => {
   try {
-    const [totalSlots, freeSlots, activeReservations, completedReservations, totalReservations] =
-      await Promise.all([
-        Slot.countDocuments(),
-        Slot.countDocuments({ status: "free" }),
-        Reservation.countDocuments({ status: { $in: ["reserved", "checked-in"] } }),
-        Reservation.countDocuments({ status: "completed" }),
-        Reservation.countDocuments()
-      ]);
+    const [
+      totalSlots,
+      freeSlots,
+      occupiedSlots,
+      activeReservations,
+      totalDrivers
+    ] = await Promise.all([
+      Slot.countDocuments(),
+      Slot.countDocuments({ status: "free" }),
+      Slot.countDocuments({ status: "occupied" }),
+      Reservation.countDocuments({
+        status: { $in: ACTIVE_STATUSES }
+      }),
+      Driver.countDocuments()
+    ]);
 
     res.json({
       totalSlots,
       freeSlots,
-      unavailableSlots: totalSlots - freeSlots,
+      occupiedSlots,
       activeReservations,
-      completedReservations,
-      totalReservations
+      totalDrivers
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Reserve a free slot. The conditional update prevents two drivers reserving the same slot.
+// RESERVE A PARKING SLOT
 router.post("/reserve", async (req, res) => {
   try {
-    const { driverId, slotId } = req.body;
-    if (!driverId?.trim() || !slotId) {
-      return res.status(400).json({ message: "Driver and slot are required" });
+    const driverId = requireDriverId(req.body.driverId);
+    const { slotId } = req.body;
+
+    if (!mongoose.isValidObjectId(slotId)) {
+      throw new ApiError(400, "Invalid slotId.");
     }
 
-    const slot = await Slot.findOneAndUpdate(
-      { _id: slotId, status: "free" },
-      { $set: { status: "occupied" } },
-      { new: true }
-    );
-    if (!slot) {
-      return res.status(409).json({ message: "Parking slot is not available" });
-    }
+    const reservation = await runTransaction(async (session) => {
+      // Ensure the driver exists without resetting an existing count.
+      await Driver.updateOne(
+        { driverId },
+        {
+          $setOnInsert: { activeCount: 0 }
+        },
+        {
+          upsert: true,
+          session
+        }
+      );
 
-    await Driver.updateOne(
-      { driverId },
-      { $setOnInsert: { activeCount: 0 } },
-      { upsert: true }
-    );
+      // Reserve the slot only if it is currently free.
+      const slot = await Slot.findOneAndUpdate(
+        {
+          _id: slotId,
+          status: "free"
+        },
+        {
+          $set: { status: "occupied" }
+        },
+        {
+          new: true,
+          session
+        }
+      );
 
-    const driver = await Driver.findOneAndUpdate(
-      { driverId, activeCount: { $lt: 2 } },
-      { $inc: { activeCount: 1 } },
-      { new: true }
-    );
+      if (!slot) {
+        throw new ApiError(
+          409,
+          "This parking slot is no longer available."
+        );
+      }
 
-    if (!driver) {
-      await Slot.updateOne({ _id: slotId, status: "occupied" }, { $set: { status: "free" } });
-      return res.status(400).json({ message: "Maximum 2 active reservations allowed" });
-    }
+      // Enforce a maximum of two active reservations.
+      const driverUpdate = await Driver.updateOne(
+        {
+          driverId,
+          activeCount: { $lt: 2 }
+        },
+        {
+          $inc: { activeCount: 1 }
+        },
+        { session }
+      );
 
-    try {
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-      const reservation = await Reservation.create({ driverId, slotId, status: "reserved", expiresAt });
-      return res.status(201).json({
-        message: "Slot reserved. Please check in within 15 minutes.",
-        reservation
-      });
-    } catch (error) {
-      await Slot.updateOne({ _id: slotId }, { $set: { status: "free" } });
-      await Driver.updateOne({ driverId, activeCount: { $gt: 0 } }, { $inc: { activeCount: -1 } });
-      throw error;
-    }
+      if (driverUpdate.modifiedCount !== 1) {
+        throw new ApiError(
+          409,
+          "Maximum of 2 active reservations allowed."
+        );
+      }
+
+      // Create the reservation in the same transaction.
+      const created = await Reservation.create(
+        [
+          {
+            driverId,
+            slotId: slot._id,
+            status: "reserved",
+            reservedAt: new Date(),
+            expiresAt: new Date(Date.now() + 15 * 60 * 1000)
+          }
+        ],
+        { session }
+      );
+
+      return created[0];
+    });
+
+    res.status(201).json({
+      success: true,
+      message: "Parking slot reserved successfully.",
+      reservation
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Cancel a reservation that is still waiting for check-in.
+// CANCEL A RESERVATION
 router.patch("/cancel/:id", async (req, res) => {
   try {
-    const { driverId } = req.body;
-    const reservation = await Reservation.findOneAndUpdate(
-      { _id: req.params.id, driverId, status: "reserved" },
-      { $set: { status: "cancelled", expiresAt: null } },
-      { new: true }
-    );
+    const driverId = requireDriverId(req.body.driverId);
+    const reservationId = req.params.id;
 
-    if (!reservation) {
-      return res.status(400).json({ message: "Active reservation not found or already checked in" });
+    if (!mongoose.isValidObjectId(reservationId)) {
+      throw new ApiError(400, "Invalid reservation ID.");
     }
 
-    await Slot.updateOne({ _id: reservation.slotId }, { $set: { status: "free" } });
-    await Driver.updateOne({ driverId, activeCount: { $gt: 0 } }, { $inc: { activeCount: -1 } });
-    res.json({ message: "Reservation cancelled successfully. Slot is available again." });
+    const result = await runTransaction(async (session) => {
+      const reservation = await Reservation.findOneAndUpdate(
+        {
+          _id: reservationId,
+          driverId,
+          status: "reserved"
+        },
+        {
+          $set: {
+            status: "cancelled",
+            expiresAt: null
+          }
+        },
+        {
+          new: true,
+          session
+        }
+      );
+
+      if (!reservation) {
+        throw new ApiError(
+          409,
+          "Reservation cannot be cancelled."
+        );
+      }
+
+      const slotUpdate = await Slot.updateOne(
+        {
+          _id: reservation.slotId,
+          status: "occupied"
+        },
+        {
+          $set: { status: "free" }
+        },
+        { session }
+      );
+
+      const driverUpdate = await Driver.updateOne(
+        {
+          driverId,
+          activeCount: { $gt: 0 }
+        },
+        {
+          $inc: { activeCount: -1 }
+        },
+        { session }
+      );
+
+      if (
+        slotUpdate.modifiedCount !== 1 ||
+        driverUpdate.modifiedCount !== 1
+      ) {
+        throw new Error("Reservation data consistency error.");
+      }
+
+      return reservation;
+    });
+
+    res.json({
+      success: true,
+      message: "Reservation cancelled successfully.",
+      reservation: result
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Confirm arrival before the 15-minute reservation deadline.
+// CHECK IN
 router.patch("/check-in/:id", async (req, res) => {
   try {
-    const reservation = await Reservation.findOneAndUpdate(
-      {
-        _id: req.params.id,
-        driverId: req.body.driverId,
-        status: "reserved",
-        expiresAt: { $gt: new Date() }
-      },
-      { $set: { status: "checked-in", expiresAt: null } },
-      { new: true }
-    );
+    const driverId = requireDriverId(req.body.driverId);
+    const reservationId = req.params.id;
 
-    if (!reservation) {
-      return res.status(400).json({ message: "Reservation expired or already checked in" });
+    if (!mongoose.isValidObjectId(reservationId)) {
+      throw new ApiError(400, "Invalid reservation ID.");
     }
-    res.json({ message: "Check-in successful. Your parking session has started." });
+
+    const reservation = await runTransaction(async (session) => {
+      const updated = await Reservation.findOneAndUpdate(
+        {
+          _id: reservationId,
+          driverId,
+          status: "reserved",
+          expiresAt: { $gt: new Date() }
+        },
+        {
+          $set: {
+            status: "checked-in",
+            expiresAt: null
+          }
+        },
+        {
+          new: true,
+          session
+        }
+      );
+
+      if (!updated) {
+        throw new ApiError(
+          409,
+          "Reservation has expired or cannot be checked in."
+        );
+      }
+
+      return updated;
+    });
+
+    res.json({
+      success: true,
+      message: "Check-in successful.",
+      reservation
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
 
-// Finish parking and release the slot.
+// CHECKOUT
 router.patch("/checkout/:id", async (req, res) => {
   try {
-    const { driverId } = req.body;
-    const reservation = await Reservation.findOneAndUpdate(
-      { _id: req.params.id, driverId, status: "checked-in" },
-      { $set: { status: "completed" } },
-      { new: true }
-    );
+    const driverId = requireDriverId(req.body.driverId);
+    const reservationId = req.params.id;
 
-    if (!reservation) {
-      return res.status(400).json({ message: "Checked-in reservation not found" });
+    if (!mongoose.isValidObjectId(reservationId)) {
+      throw new ApiError(400, "Invalid reservation ID.");
     }
 
-    await Slot.updateOne({ _id: reservation.slotId }, { $set: { status: "free" } });
-    await Driver.updateOne({ driverId, activeCount: { $gt: 0 } }, { $inc: { activeCount: -1 } });
-    res.json({ message: "Checkout successful. Slot is now available." });
+    const reservation = await runTransaction(async (session) => {
+      const updated = await Reservation.findOneAndUpdate(
+        {
+          _id: reservationId,
+          driverId,
+          status: "checked-in"
+        },
+        {
+          $set: { status: "completed" }
+        },
+        {
+          new: true,
+          session
+        }
+      );
+
+      if (!updated) {
+        throw new ApiError(
+          409,
+          "Reservation cannot be checked out."
+        );
+      }
+
+      const slotUpdate = await Slot.updateOne(
+        {
+          _id: updated.slotId,
+          status: "occupied"
+        },
+        {
+          $set: { status: "free" }
+        },
+        { session }
+      );
+
+      const driverUpdate = await Driver.updateOne(
+        {
+          driverId,
+          activeCount: { $gt: 0 }
+        },
+        {
+          $inc: { activeCount: -1 }
+        },
+        { session }
+      );
+
+      if (
+        slotUpdate.modifiedCount !== 1 ||
+        driverUpdate.modifiedCount !== 1
+      ) {
+        throw new Error("Reservation data consistency error.");
+      }
+
+      return updated;
+    });
+
+    res.json({
+      success: true,
+      message: "Checkout successful.",
+      reservation
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendError(res, error);
   }
 });
+
+// EXPIRE UNCHECKED-IN RESERVATIONS
+let expiryRunning = false;
+
+async function sweepExpiredReservations() {
+  if (expiryRunning) return;
+
+  expiryRunning = true;
+
+  try {
+    const expiredItems = await Reservation.find({
+      status: "reserved",
+      expiresAt: { $lte: new Date() }
+    }).select("_id");
+
+    for (const item of expiredItems) {
+      try {
+        await runTransaction(async (session) => {
+          const reservation = await Reservation.findOneAndUpdate(
+            {
+              _id: item._id,
+              status: "reserved",
+              expiresAt: { $lte: new Date() }
+            },
+            {
+              $set: {
+                status: "expired",
+                expiresAt: null
+              }
+            },
+            {
+              new: true,
+              session
+            }
+          );
+
+          // Another operation may already have cancelled,
+          // checked in, or expired this reservation.
+          if (!reservation) return;
+
+          const slotUpdate = await Slot.updateOne(
+            {
+              _id: reservation.slotId,
+              status: "occupied"
+            },
+            {
+              $set: { status: "free" }
+            },
+            { session }
+          );
+
+          const driverUpdate = await Driver.updateOne(
+            {
+              driverId: reservation.driverId,
+              activeCount: { $gt: 0 }
+            },
+            {
+              $inc: { activeCount: -1 }
+            },
+            { session }
+          );
+
+          if (
+            slotUpdate.modifiedCount !== 1 ||
+            driverUpdate.modifiedCount !== 1
+          ) {
+            throw new Error(
+              `Expiry consistency error for reservation ${item._id}`
+            );
+          }
+        });
+      } catch (error) {
+        console.error(
+          `Could not expire reservation ${item._id}:`,
+          error.message
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Reservation expiry error:", error);
+  } finally {
+    expiryRunning = false;
+  }
+}
+
+router.sweepExpiredReservations = sweepExpiredReservations;
 
 module.exports = router;
